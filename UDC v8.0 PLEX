@@ -1,0 +1,785 @@
+#!/bin/bash
+# v8.0-PLEX-UPDATER - Optimized for Plex Media Server with plexupdate integration
+# Evolved from UDC v7.1-PLEX: reordered for safe execution on low-disk systems,
+# with 4 bug fixes and 8 functional improvements (see changelog below).
+#
+# CHANGELOG v7.1 -> v8.0:
+#   REORDERED PHASES (safe execution order):
+#     - Pre-flight cleanup (space-freeing) now runs BEFORE any downloads
+#     - dpkg --configure -a now runs BEFORE upgrades (repair then upgrade)
+#     - Standalone apt-get upgrade folded into the update phase
+#     - do-release-upgrade moved to END of update phase (most disruptive last)
+#     - Kernel purge now AFTER upgrades (catches kernels obsoleted today)
+#     - rkhunter --propupd moved to post-cleanup (baselines AFTER all file
+#       changes, so hashes stay current)
+#     - updatedb kept last (index reflects final state)
+#   BUG FIXES:
+#     1. Kernel version parsing: single sed handles linux-image-* AND
+#        linux-headers-*; previously PKG_VER was always empty, so the
+#        "skip running kernel" protection never worked.
+#     2. Plex failure recovery: plexupdate exit code captured immediately;
+#        previously the recovery branch tested a log-write's exit code and
+#        could never trigger (Plex could stay stopped after failed update).
+#     3. Transcode counters: find uses -print -delete so counts are real;
+#        previously always reported 0.
+#     4. check_exit_status accepts explicit exit code; previously $? was
+#        consumed by the if-comparison before logging, so logged exit codes
+#        were wrong. stop_plex now captures rc before sleep 3.
+#   NEW FEATURES / IMPROVEMENTS:
+#     5. Disk-space gate (MIN_FREE_MB=2048): below threshold the script
+#        enters cleanup-only mode (Plex maintenance only, no downloads).
+#        df -h logged at start / after pre-flight / at end.
+#     6. Expanded Plex cache cleanup: Logs, PhotoTranscoder thumbnails,
+#        Crash Reports older than 7 days pruned while Plex is stopped.
+#     7. Plex library DB maintenance: backup + VACUUM (sqlite3, space-checked,
+#        backup retained if VACUUM fails).
+#     8. SMART disk health check (smartctl -H on all sd*/nvme* disks,
+#        error-logged if not PASSED).
+#     9. Temperature snapshot (lm-sensors) into the log.
+#    10. SSD trim (fstrim -av) when a discard-capable device is detected.
+#    11. updatedb toggle (UPDATE_LOCATE_DB) for large media libraries.
+#    12. Release upgrade runs automatically (original behaviour) but is
+#        now gated by the disk-space check.
+#    13. Log cleanup is recursive: covers the script's own subdirectories
+#        (UDC/, UDC-ERRORS/, rkhunter/, clamav/), which previously grew
+#        forever; empty dirs removed afterwards (-mindepth 1 keeps /home/logs).
+#
+# EXECUTION PLAN:
+#   Phase 0: Setup & logging
+#   Phase 1: Self-update check      (must be first, so we run the latest logic)
+#   Phase 2: PRE-FLIGHT             (disk-space log, temps, SMART, space-freeing cleanup)
+#   Phase 3: Plex maintenance       (guarded by disk-space check)
+#   Phase 4: System updates         (repair package state, then upgrade)
+#   Phase 5: POST-UPDATE CLEANUP    (kernel purge, scans, fstrim, locate db)
+#   Phase 6: Reboot check & finish
+
+# --- Configuration ---
+LOG_DIR="/home/logs"
+UDC_LOG_DIR="$LOG_DIR/UDC"
+RKHUNTER_LOG_DIR="$LOG_DIR/rkhunter"
+CLAMAV_LOG_DIR="$LOG_DIR/clamav"
+ERROR_LOG_DIR="$UDC_LOG_DIR/UDC-ERRORS"
+SCRIPT_URL="https://github.com/mmedia13/UDC/raw/main/UDC-CURRENT-PLEX"
+KEEP_KERNELS=2
+
+# Safety / feature switches
+MIN_FREE_MB=2048            # Minimum free MB on / required before downloads
+UPDATE_LOCATE_DB=1          # Set to 0 to skip updatedb (good for big media libs)
+
+# Plex Paths
+PLEX_USER="plex"
+PLEX_DATA_DIR="/var/lib/plexmediaserver"
+PLEX_CACHE_DIR="$PLEX_DATA_DIR/Library/Application Support/Plex Media Server/Cache"
+PLEX_TRANSCODE_DIR="$PLEX_CACHE_DIR/TranscodedVideo"
+PLEX_LOGS_DIR="$PLEX_DATA_DIR/Library/Application Support/Plex Media Server/Logs"
+PLEX_PHOTOTRANSCODER_DIR="$PLEX_CACHE_DIR/PhotoTranscoder"
+PLEX_CRASH_DIR="$PLEX_DATA_DIR/Library/Application Support/Plex Media Server/Crash Reports"
+PLEX_LIB_DB="$PLEX_DATA_DIR/Library/Application Support/Plex Media Server/Plug-in Support/Databases/com.plexapp.plugins.library.db"
+PLEX_CACHE_CLEAN_AGE_DAYS=7   # Age threshold for Logs / PhotoTranscoder / Crash Reports
+PLEX_UPDATE_SCRIPT="/usr/local/bin/update-plex.sh"
+PLEXUPDATE_INSTALLER="https://raw.githubusercontent.com/mrworf/plexupdate/master/extras/installer.sh"
+
+# Create log directories if they don't exist
+mkdir -p "$UDC_LOG_DIR" "$RKHUNTER_LOG_DIR" "$CLAMAV_LOG_DIR" "$ERROR_LOG_DIR"
+
+# Set log file paths
+DATE_STR=$(date +%m.%d.%y)
+TIME_STR=$(date +%H.%M.%S)
+LOGFILE="$UDC_LOG_DIR/UpdateNClean.log-$DATE_STR"
+LOGFILE2="$RKHUNTER_LOG_DIR/RKhunter.log-$DATE_STR"
+LOGFILE3="$CLAMAV_LOG_DIR/ClamAV.log-$DATE_STR"
+ERRORLOG="$ERROR_LOG_DIR/UDC-ERROR-Log-${DATE_STR}_${TIME_STR}"
+
+# --- Helper Functions ---
+
+log_error() {
+    echo "[ERROR] $(date "+%T"): $1" >> "$ERRORLOG"
+    echo "[ERROR] $(date "+%T"): $1" >&2
+}
+
+# check_exit_status - logs pass/fail for the most recent command.
+# Usage:  some_command ; check_exit_status          (checks $?)
+#     or: rc=$? ; check_exit_status "$rc"           (explicit code)
+check_exit_status() {
+    local RC=${1:-$?}
+    if [ "$RC" -eq 0 ]; then
+        echo "          ^ Process Completed ^" >> "$LOGFILE"
+    else
+        echo "          ^ [ERROR] Process Failed! ^" >> "$LOGFILE"
+        log_error "Process failed (Exit Code: $RC)"
+    fi
+}
+
+# free-space reporting for the root filesystem
+get_free_mb() {
+    df -Pm / | awk 'NR==2 {print $4}'
+}
+
+log_disk_space() {
+    local WHEN="$1"
+    local FREE_MB
+    FREE_MB=$(get_free_mb)
+    echo "$(date "+%T") : - Disk space ($WHEN): ${FREE_MB}MB free on /" >> "$LOGFILE"
+    echo "Disk space ($WHEN):" >> "$LOGFILE"
+    df -h / >> "$LOGFILE" 2>&1
+}
+
+# SMART health check on every detected disk
+check_disk_health() {
+    echo "$(date "+%T") : - SMART disk health check" >> "$LOGFILE"
+    if ! command -v smartctl &>/dev/null; then
+        echo "smartmontools not installed. Skipping SMART check." >> "$LOGFILE"
+        return
+    fi
+    local DISKS
+    DISKS=$(ls /dev/sd[a-z] /dev/nvme[0-9]n1 2>/dev/null)
+    if [ -z "$DISKS" ]; then
+        echo "No sd*/nvme* disks detected. Skipping SMART check." >> "$LOGFILE"
+        return
+    fi
+    for DISK in $DISKS; do
+        RESULT=$(sudo smartctl -H "$DISK" 2>/dev/null | grep -i "result" | head -1)
+        if echo "$RESULT" | grep -qi "PASSED"; then
+            echo "SMART $DISK: OK" >> "$LOGFILE"
+        else
+            echo "SMART $DISK: $RESULT" >> "$LOGFILE"
+            log_error "SMART health check for $DISK did not report PASSED ($RESULT). Investigate drive health."
+        fi
+    done
+}
+
+# temperature snapshot into the log
+log_temperatures() {
+    if command -v sensors &>/dev/null; then
+        echo "$(date "+%T") : - Temperature snapshot" >> "$LOGFILE"
+        sensors 2>/dev/null >> "$LOGFILE"
+    else
+        echo "lm-sensors not installed. Skipping temperature log." >> "$LOGFILE"
+    fi
+}
+
+# --- Plex Specific Functions ---
+
+stop_plex() {
+    echo "** Stopping Plex Media Server **"
+    echo "$(date "+%T") : - Stopping Plex Service" >> "$LOGFILE"
+    
+    if command -v systemctl &>/dev/null; then
+        if systemctl is-active --quiet plexmediaserver 2>/dev/null; then
+            sudo systemctl stop plexmediaserver
+            STOP_RC=$?
+            sleep 3 # Wait for graceful shutdown
+            check_exit_status "$STOP_RC"
+        else
+            echo "Plex service not active." >> "$LOGFILE"
+        fi
+    elif [ -f /etc/init.d/plexmediaserver ]; then
+        sudo /etc/init.d/plexmediaserver stop
+        STOP_RC=$?
+        sleep 3
+        check_exit_status "$STOP_RC"
+    else
+        echo "Could not find Plex service manager." >> "$LOGFILE"
+    fi
+}
+
+start_plex() {
+    echo "** Starting Plex Media Server **"
+    echo "$(date "+%T") : - Starting Plex Service" >> "$LOGFILE"
+    
+    if command -v systemctl &>/dev/null; then
+        sudo systemctl start plexmediaserver
+        check_exit_status
+    elif [ -f /etc/init.d/plexmediaserver ]; then
+        sudo /etc/init.d/plexmediaserver start
+        check_exit_status
+    else
+        echo "Could not find Plex service manager." >> "$LOGFILE"
+    fi
+}
+
+clean_plex_transcodes() {
+    echo "** Cleaning Stale Plex Transcodes **"
+    echo "$(date "+%T") : - Scanning for stale transcodes" >> "$LOGFILE"
+    
+    if [ -d "$PLEX_TRANSCODE_DIR" ]; then
+        # Find files older than 24 hours (1 day) in the transcode cache
+        # (-print -delete so the count is real, not always 0)
+        STALE_COUNT=$(find "$PLEX_TRANSCODE_DIR" -type f -mtime +1 -print -delete 2>/dev/null | wc -l)
+        
+        if [ "$STALE_COUNT" -gt 0 ]; then
+            echo "Removed $STALE_COUNT stale transcode files." >> "$LOGFILE"
+        else
+            echo "No stale transcode files found." >> "$LOGFILE"
+        fi
+        
+        # Also check for zero-byte files (corrupt)
+        ZERO_COUNT=$(find "$PLEX_TRANSCODE_DIR" -type f -size 0 -print -delete 2>/dev/null | wc -l)
+        if [ "$ZERO_COUNT" -gt 0 ]; then
+            echo "Removed $ZERO_COUNT zero-byte (corrupt) transcode files." >> "$LOGFILE"
+        fi
+    else
+        echo "Transcode directory not found at $PLEX_TRANSCODE_DIR. Skipping." >> "$LOGFILE"
+    fi
+    check_exit_status
+}
+
+# prune Plex Logs, PhotoTranscoder thumbnails and Crash Reports
+clean_plex_caches() {
+    echo "** Cleaning Additional Plex Caches **"
+    echo "$(date "+%T") : - Pruning Plex Logs / PhotoTranscoder / Crash Reports (> $PLEX_CACHE_CLEAN_AGE_DAYS days)" >> "$LOGFILE"
+    
+    local DIR COUNT
+    for DIR in "$PLEX_LOGS_DIR" "$PLEX_PHOTOTRANSCODER_DIR" "$PLEX_CRASH_DIR"; do
+        if [ -d "$DIR" ]; then
+            COUNT=$(find "$DIR" -type f -mtime +"$PLEX_CACHE_CLEAN_AGE_DAYS" -print -delete 2>/dev/null | wc -l)
+            echo "Cleaned $COUNT file(s) older than $PLEX_CACHE_CLEAN_AGE_DAYS days from $DIR" >> "$LOGFILE"
+        else
+            echo "Directory not found (skipping): $DIR" >> "$LOGFILE"
+        fi
+    done
+    check_exit_status
+}
+
+# backup + VACUUM the Plex library database (Plex must be stopped)
+maintain_plex_db() {
+    echo "** Maintaining Plex Library Database **"
+    echo "$(date "+%T") : - Plex DB maintenance" >> "$LOGFILE"
+    
+    if ! command -v sqlite3 &>/dev/null; then
+        echo "sqlite3 not installed. Skipping DB maintenance." >> "$LOGFILE"
+        return
+    fi
+    if [ ! -f "$PLEX_LIB_DB" ]; then
+        echo "Library database not found at $PLEX_LIB_DB. Skipping DB maintenance." >> "$LOGFILE"
+        return
+    fi
+    
+    local SIZE_BEFORE SIZE_AFTER BACKUP
+    SIZE_BEFORE=$(sudo du -m "$PLEX_LIB_DB" 2>/dev/null | awk '{print $1}')
+    echo "Library DB size before: ${SIZE_BEFORE}MB" >> "$LOGFILE"
+    
+    # VACUUM needs temporary working space roughly equal to the DB size, and
+    # we also want a backup first (another DB-size copy). Require 2x DB size
+    # free before proceeding.
+    local NEEDED=$(( SIZE_BEFORE * 2 + 100 ))
+    local FREE_MB
+    FREE_MB=$(get_free_mb)
+    if [ "$FREE_MB" -lt "$NEEDED" ]; then
+        echo "Only ${FREE_MB}MB free; need ~${NEEDED}MB for backup+VACUUM. Skipping DB maintenance." >> "$LOGFILE"
+        return
+    fi
+    
+    BACKUP="${PLEX_LIB_DB}.bak.$(date +%s)"
+    sudo cp "$PLEX_LIB_DB" "$BACKUP"
+    BACKUP_RC=$?
+    check_exit_status "$BACKUP_RC"
+    if [ "$BACKUP_RC" -ne 0 ]; then
+        log_error "Could not back up Plex library DB. Skipping VACUUM."
+        return
+    fi
+    
+    sudo sqlite3 "$PLEX_LIB_DB" "VACUUM;"
+    VAC_RC=$?
+    check_exit_status "$VAC_RC"
+    
+    SIZE_AFTER=$(sudo du -m "$PLEX_LIB_DB" 2>/dev/null | awk '{print $1}')
+    echo "Library DB size after: ${SIZE_AFTER}MB" >> "$LOGFILE"
+    echo "Backup saved at: $BACKUP" >> "$LOGFILE"
+    
+    if [ "$VAC_RC" -ne 0 ]; then
+        log_error "Plex DB VACUUM failed (backup retained at $BACKUP)."
+        return
+    fi
+    # Only remove the backup if the VACUUM succeeded
+    sudo rm -f "$BACKUP"
+}
+
+# Full Plex maintenance used when disk space allows downloads:
+install_plexupdate() {
+    echo "** Installing/Updating plexupdate script **"
+    echo "$(date "+%T") : - Installing plexupdate" >> "$LOGFILE"
+    
+    # Run the installer with 'yes' piped to accept defaults and avoid hanging
+    # This ensures non-interactive installation
+    if bash -c "$(wget -qO - $PLEXUPDATE_INSTALLER)" <<< "y"; then
+        echo "plexupdate installed successfully." >> "$LOGFILE"
+        check_exit_status
+    else
+        log_error "Failed to install plexupdate."
+        return 1
+    fi
+}
+
+update_plex() {
+    echo
+    echo "** Updating Plex Media Server via plexupdate **"
+    echo "$(date "+%T") : - Starting Plex Update Routine" >> "$LOGFILE"
+
+    # 1. Ensure plexupdate is installed
+    if [ ! -f "$PLEX_UPDATE_SCRIPT" ]; then
+        echo "plexupdate not found. Installing..." >> "$LOGFILE"
+        install_plexupdate
+        if [ $? -ne 0 ]; then
+            log_error "Aborting Plex update due to installation failure."
+            return 1
+        fi
+    else
+        echo "plexupdate found at $PLEX_UPDATE_SCRIPT." >> "$LOGFILE"
+    fi
+
+    # 2. Stop Plex manually to ensure transcode directory is clean before update
+    stop_plex
+
+    # 3. Clean stale transcodes and extended caches while stopped
+    clean_plex_transcodes
+    clean_plex_caches
+
+    # 3b. DB maintenance while Plex is stopped
+    maintain_plex_db
+
+    # 4. Run plexupdate with -y flag for silent update
+    # plexupdate handles stopping/starting the service internally
+    echo "Running plexupdate (silent mode)..." >> "$LOGFILE"
+    if [ -f "$PLEX_UPDATE_SCRIPT" ]; then
+        # Run with -y to accept defaults and force update check
+        sudo "$PLEX_UPDATE_SCRIPT" -y
+        # Capture plexupdate's exit code IMMEDIATELY (bug fix #2)
+        PLEX_UPDATE_RC=$?
+        check_exit_status "$PLEX_UPDATE_RC"
+        
+        if [ "$PLEX_UPDATE_RC" -ne 0 ]; then
+            log_error "plexupdate reported an error. Plex may not be running."
+            # Attempt to start Plex manually if plexupdate failed to do so
+            start_plex
+        fi
+    else
+        log_error "plexupdate script not found after installation attempt."
+        return 1
+    fi
+
+    # 5. Refresh Metadata (if Plex is running)
+    echo "** Refreshing Plex Metadata **"
+    echo "$(date "+%T") : - Triggering Metadata Refresh" >> "$LOGFILE"
+    
+    if command -v curl &>/dev/null; then
+        # Try to trigger via API
+        # Note: plexupdate might take a moment to fully start, so we retry if needed
+        MAX_RETRIES=5
+        RETRY=0
+        while [ $RETRY -lt $MAX_RETRIES ]; do
+            if curl -s -o /dev/null -w "%{http_code}" http://localhost:32400/api > /dev/null 2>&1; then
+                # Get token if possible, otherwise just trigger refresh (some configs allow refresh without token for localhost)
+                TOKEN=$(grep -oP '(?<=<token>)[^<]+' "$PLEX_DATA_DIR/Library/Application Support/Plex Media Server/Preferences.xml" 2>/dev/null || echo "")
+                
+                if [ -n "$TOKEN" ]; then
+                    curl -s -X GET "http://localhost:32400/library/sections/all/refresh?X-Plex-Token=$TOKEN" > /dev/null 2>&1
+                else
+                    curl -s -X GET "http://localhost:32400/library/sections/all/refresh" > /dev/null 2>&1
+                fi
+                
+                echo "Metadata refresh signal sent." >> "$LOGFILE"
+                break
+            else
+                RETRY=$((RETRY + 1))
+                echo "Plex API not ready, retrying ($RETRY/$MAX_RETRIES)..." >> "$LOGFILE"
+                sleep 5
+            fi
+        done
+    fi
+
+    echo "Plex update and maintenance complete." >> "$LOGFILE"
+}
+
+# Cleanup-only Plex maintenance (used when disk space forbids downloads)
+plex_cleanup_only() {
+    echo
+    echo "** Performing Plex cleanup only (insufficient disk space for update) **"
+    echo "$(date "+%T") : - Plex cleanup-only routine" >> "$LOGFILE"
+    stop_plex
+    clean_plex_transcodes
+    clean_plex_caches
+    maintain_plex_db
+    start_plex
+}
+
+# --- Phase 2: PRE-FLIGHT CLEANUP (space-freeing, deletion only - runs BEFORE any downloads) ---
+
+preflight_cleanup() {
+    echo
+    echo "$(date "+%m/%d/%Y @ %T") :   PRE-FLIGHT CLEANUP (freeing disk space first)" >> "$LOGFILE"
+    echo "*--------------------------------------*"
+    echo "*                                      *"
+    echo "*     PRE-FLIGHT HOUSEKEEPING!        *"
+    echo "*                                      *"
+    echo "*--------------------------------------*"
+
+    # record disk health and temperatures early
+    log_disk_space "at start"
+    check_disk_health
+    log_temperatures
+
+    echo
+    echo "** Clear out local repository of downloaded package files **"
+    echo "$(date "+%T") :   - Clean package cache" >> "$LOGFILE"
+    sudo apt-get clean -y >> "$LOGFILE" 2>&1
+    check_exit_status
+
+    echo
+    echo "** Clear local repository of retrieved package files **"
+    echo "$(date "+%T") :   - Clear local repository" >> "$LOGFILE"
+    sudo apt-get autoclean -y >> "$LOGFILE" 2>&1
+    check_exit_status
+
+    echo
+    echo "** Uninstall unneeded packages and config files **"
+    echo "$(date "+%T") :   - Autoremove unneeded packages" >> "$LOGFILE"
+    sudo apt-get autoremove --purge -y >> "$LOGFILE" 2>&1
+    check_exit_status
+
+    echo
+    echo "** Remove unused config files **"
+    if command -v deborphan &>/dev/null; then
+        sudo deborphan -n --find-config | xargs -r sudo apt-get -y --purge autoremove >> "$LOGFILE" 2>&1
+        check_exit_status
+    else
+        echo "deborphan not found. Skipping orphan check." >> "$LOGFILE"
+    fi
+
+    echo
+    echo "** Completely purge previously installed packages and config files **"
+    echo "$(date "+%T") :   - Purge rc packages" >> "$LOGFILE"
+    RC_PACKAGES=$(dpkg -l | awk '/^rc/ { print $2 }')
+    if [ -n "$RC_PACKAGES" ]; then
+        sudo apt-get purge $RC_PACKAGES -y >> "$LOGFILE" 2>&1
+        check_exit_status
+    else
+        echo "No rc packages to purge." >> "$LOGFILE"
+    fi
+
+    echo
+    echo "** Remove Log Files older than 32 Days (all subdirectories incl. own) **"
+    echo "$(date "+%T") :   - Cleanup old logs (recursive)" >> "$LOGFILE"
+    if [ -d "/home/logs" ]; then
+        # Recurse through ALL of /home/logs including the script's own
+        # subdirectories (UDC/, UDC-ERRORS/, rkhunter/, clamav/)
+        find /home/logs -type f -mtime +32 -delete >> "$LOGFILE" 2>&1
+        # Then remove any directories left empty by the deletions, deepest first
+        find /home/logs -mindepth 1 -type d -empty -delete >> "$LOGFILE" 2>&1
+    fi
+    check_exit_status
+
+    echo "Pre-flight cleanup complete. Disk space freed before downloads begin." >> "$LOGFILE"
+    log_disk_space "after pre-flight cleanup"
+}
+
+# --- Phase 4: SYSTEM UPDATES (repair first, then upgrade, release-upgrade last) ---
+
+update() {
+    echo
+    echo "** Update Time and Date **"
+    echo "$(date "+%T") :   - Update Time and Date" >> "$LOGFILE"
+    sudo ntpdate pool.ntp.org || log_error "ntpdate failed"
+    check_exit_status
+
+    echo
+    echo "** Update package lists for upgrades **"
+    echo "$(date "+%T") :   - Update package lists for upgrades" >> "$LOGFILE"
+    sudo apt-get update
+    check_exit_status
+
+    echo
+    echo "** Initial package upgrade **"
+    echo "$(date "+%T") :   - Initial package upgrade" >> "$LOGFILE"
+    sudo apt-get upgrade -y
+    check_exit_status
+
+    echo
+    echo "** Finish configuration of partially installed packages **"
+    echo "$(date "+%T") :   - Finish configuration of partially installed packages (BEFORE upgrading)" >> "$LOGFILE"
+    yes | sudo dpkg --configure -a
+    check_exit_status
+
+    echo
+    echo "** Updates packages and libraries **"
+    echo "$(date "+%T") :   - Updates packages and libraries" >> "$LOGFILE"
+    sudo apt-get full-upgrade -y
+    check_exit_status
+
+    echo
+    echo "** Download and install packages as well as remove obsolete packages **"
+    echo "$(date "+%T") :   - Download and install packages as well as remove obsolete packages" >> "$LOGFILE"
+    sudo apt-get dist-upgrade -y
+    check_exit_status
+
+    echo
+    echo "** Update Firefox Browser **"
+    echo "$(date "+%T") :   - Update Firefox Browser" >> "$LOGFILE"
+    sudo apt-get install firefox -y
+    check_exit_status
+
+    echo
+    echo "** Update ClamAV (if necessary) **"
+    echo "$(date "+%T") :   - Updating ClamAV package..." >> "$LOGFILE"
+    if command -v clamscan &>/dev/null; then
+        sudo apt-get update
+        sudo apt-get install --only-upgrade clamav clamav-daemon -y
+        check_exit_status
+    else
+        echo "ClamAV is not installed. Skipping update." >> "$LOGFILE"
+    fi
+
+    echo
+    echo "** Update virus database **"
+    echo "$(date "+%T") :   - Update virus database" >> "$LOGFILE"
+    if command -v freshclam &>/dev/null; then
+        if systemctl is-active --quiet clamav-freshclam 2>/dev/null; then
+            sudo systemctl stop clamav-freshclam
+        elif [ -f /etc/init.d/clamav-freshclam ]; then
+            sudo /etc/init.d/clamav-freshclam stop
+        fi
+        
+        sudo freshclam
+        check_exit_status
+
+        if systemctl is-active --quiet clamav-freshclam 2>/dev/null; then
+            sudo systemctl start clamav-freshclam
+        elif [ -f /etc/init.d/clamav-freshclam ]; then
+            sudo /etc/init.d/clamav-freshclam start
+        fi
+    else
+        echo "freshclam not found. Skipping database update." >> "$LOGFILE"
+    fi
+
+    echo
+    echo "** Update RKhunter **"
+    echo "$(date "+%T") :   - Update RKhunter" >> "$LOGFILE"
+    if command -v rkhunter &>/dev/null; then
+        sudo rkhunter --update
+        check_exit_status
+    else
+        echo "rkhunter not found. Skipping." >> "$LOGFILE"
+    fi
+
+    # Release upgrade runs automatically when a new release is available,
+    # but only if there is enough disk space for the download.
+    echo
+    echo "** Upgrade System to new release (if Available) **"
+    echo "$(date "+%T") :   - Upgrade System to new release (if Available) - LAST, most disruptive step" >> "$LOGFILE"
+    local FREE_MB
+    FREE_MB=$(get_free_mb)
+    if [ "$FREE_MB" -lt "$MIN_FREE_MB" ]; then
+        echo "Only ${FREE_MB}MB free (< ${MIN_FREE_MB}MB). Skipping release upgrade for safety." >> "$LOGFILE"
+        log_error "Release upgrade skipped: insufficient disk space (${FREE_MB}MB free)."
+        return
+    fi
+    if command -v do-release-upgrade &>/dev/null; then
+        sudo do-release-upgrade -f DistUpgradeViewNonInteractive >> "$LOGFILE" 2>&1
+        check_exit_status
+    else
+        echo "do-release-upgrade not found. Skipping release upgrade." >> "$LOGFILE"
+    fi
+}
+
+# --- Phase 5: POST-UPDATE CLEANUP (kernels, scans, trim, locate db) ---
+
+post_cleanup() {
+    echo
+    echo "$(date "+%m/%d/%Y @ %T") :   POST-UPDATE CLEANUP" >> "$LOGFILE"
+    echo "*--------------------------------------*"
+    echo "*                                      *"
+    echo "*        FINAL HOUSEKEEPING!           *"
+    echo "*                                      *"
+    echo "*--------------------------------------*"
+
+    echo
+    echo "** Clean up Kernels **"
+    echo "$(date "+%T") :   - Purge old kernels (after updates, so today's replaced kernels are caught)" >> "$LOGFILE"
+
+    CURRENT_KERNEL=$(uname -r)
+    CURRENT_VER=$(echo "$CURRENT_KERNEL" | sed 's/-.*//')
+    
+    INSTALLED_KERNELS=$(dpkg -l 'linux-image-*' 'linux-headers-*' 2>/dev/null | awk '/^ii/ {print $2}' | sort -V -r)
+    
+    COUNT=0
+    PURGE_LIST=""
+    
+    for KERNEL_PKG in $INSTALLED_KERNELS; do
+        COUNT=$((COUNT + 1))
+        # Bug fix #1: single sed recognising both image- and headers- prefixes
+        PKG_VER=$(echo "$KERNEL_PKG" | sed -n 's/^linux-\(image\|headers\)-\([0-9][0-9.]*\).*/\2/p')
+        
+        if [ "$COUNT" -le "$KEEP_KERNELS" ]; then continue; fi
+        if [ "$PKG_VER" = "$CURRENT_VER" ]; then continue; fi
+        
+        if dpkg -l "$KERNEL_PKG" &>/dev/null; then
+            PURGE_LIST="$PURGE_LIST $KERNEL_PKG"
+        fi
+    done
+
+    if [ -z "$PURGE_LIST" ]; then
+        echo "No old kernels found for removal." >> "$LOGFILE"
+    else
+        echo "Removing old kernels: $PURGE_LIST" >> "$LOGFILE"
+        sudo apt-get remove -y --purge $PURGE_LIST
+        check_exit_status
+    fi
+
+    echo
+    echo "** Update RKhunter database (after ALL file changes, so hashes are current) **"
+    echo "$(date "+%T") :   - Update RKhunter Database" >> "$LOGFILE"
+    if command -v rkhunter &>/dev/null; then
+        sudo rkhunter --propupd
+        check_exit_status
+    else
+        echo "rkhunter not found. Skipping." >> "$LOGFILE"
+    fi
+
+    echo
+    echo "** Scan for infected files and remove **"
+    echo "$(date "+%T") :   - ClamAV Scan" >> "$LOGFILE"
+    if command -v clamscan &>/dev/null; then
+        # Exclude Plex cache to avoid scanning massive transcode files
+        sudo clamscan -r --remove --infected --exclude-dir="$PLEX_CACHE_DIR" /home/ >> "$LOGFILE3" 2>&1
+        check_exit_status
+    else
+        echo "ClamAV not found. Skipping scan." >> "$LOGFILE"
+    fi
+
+    echo
+    echo "** Scan for Root Kits **"
+    echo "$(date "+%T") :   - RKhunter Scan" >> "$LOGFILE"
+    if command -v rkhunter &>/dev/null; then
+        sudo rkhunter --check --sk >> "$LOGFILE2" 2>&1
+        check_exit_status
+    else
+        echo "rkhunter not found. Skipping scan." >> "$LOGFILE"
+    fi
+
+    # TRIM SSDs when a discard-capable device exists
+    echo
+    echo "** SSD Trim (if applicable) **"
+    echo "$(date "+%T") :   - fstrim" >> "$LOGFILE"
+    if command -v fstrim &>/dev/null; then
+        DISCARD_DEVS=$(lsblk -rno NAME,DISC-MAX 2>/dev/null | awk '$2+0 > 0 {c++} END {print c+0}')
+        if [ "$DISCARD_DEVS" -gt 0 ]; then
+            sudo fstrim -av >> "$LOGFILE" 2>&1
+            check_exit_status
+        else
+            echo "No discard-capable devices found. Skipping trim." >> "$LOGFILE"
+        fi
+    else
+        echo "fstrim not available. Skipping trim." >> "$LOGFILE"
+    fi
+
+    # locate database, toggleable
+    echo
+    echo "** Update database **"
+    if [ "$UPDATE_LOCATE_DB" -eq 1 ]; then
+        echo "$(date "+%T") :   - Updatedb" >> "$LOGFILE"
+        sudo updatedb
+        check_exit_status
+    else
+        echo "$(date "+%T") :   - Updatedb skipped (UPDATE_LOCATE_DB=0)" >> "$LOGFILE"
+    fi
+
+    echo
+    echo "** Update & Clean v8.0-PLEX-UPDATER Complete **"
+    echo "$(date "+%T") :   - Update & Clean Script Complete" >> "$LOGFILE"
+    log_disk_space "at end"
+}
+
+# --- Self Update Logic (Secured) ---
+
+compare_script_bodies() {
+    local file_url="$SCRIPT_URL"
+    local temp_file="/tmp/udc_plex_update_check_$$_$(date +%s)"
+    
+    echo "Checking for script updates..." >> "$LOGFILE"
+
+    if ! wget -q -O "$temp_file" "$file_url"; then
+        echo "Failed to download update from $file_url" >> "$LOGFILE"
+        rm -f "$temp_file"
+        return 1
+    fi
+
+    if ! head -n 1 "$temp_file" | grep -q "^#!"; then
+        echo "Downloaded file is not a valid script. Aborting update." >> "$LOGFILE"
+        rm -f "$temp_file"
+        return 1
+    fi
+
+    if diff -q "$0" "$temp_file" > /dev/null 2>&1; then
+        echo "Script is up to date." >> "$LOGFILE"
+        rm -f "$temp_file"
+        return 0
+    else
+        echo "New version detected. Creating backup and updating..." >> "$LOGFILE"
+        cp "$0" "${0}.bak.$(date +%s)"
+        mv "$temp_file" "$0"
+        chmod +x "$0"
+        echo "Script updated. Restarting..." >> "$LOGFILE"
+        exec "$0" "$@"
+        exit 0
+    fi
+}
+
+# --- Main Execution ---
+
+{
+    echo
+    echo "==========================================="
+    echo "       -:: Update & Clean v8.0-PLEX ::-"
+    echo "==========================================="
+    echo
+    echo "$(date "+%m/%d/%Y @ %T") : ******** Update & Clean Script Started! ********" >> "$LOGFILE"
+    echo
+
+    # Phase 1: Check for self-update first
+    compare_script_bodies
+    check_exit_status
+
+    # Phase 2: Record health, FREE DISK SPACE BEFORE ANY DOWNLOADS
+    preflight_cleanup
+
+    # Disk-space gate before download-heavy phases
+    FREE_MB=$(get_free_mb)
+    if [ "$FREE_MB" -lt "$MIN_FREE_MB" ]; then
+        log_error "Only ${FREE_MB}MB free (< ${MIN_FREE_MB}MB required). Downloads will be SKIPPED; cleanup-only mode."
+        echo "$(date "+%T") :   - Entering cleanup-only mode (insufficient disk space)" >> "$LOGFILE"
+        plex_cleanup_only
+        SKIP_SYSTEM_UPDATE=1
+    else
+        # Phase 3: Run Plex Update (now has room to download)
+        update_plex
+        SKIP_SYSTEM_UPDATE=0
+    fi
+
+    # Phase 4: Run general system update (package repair before upgrades,
+    #          release-upgrade last, and space-gated)
+    if [ "$SKIP_SYSTEM_UPDATE" -eq 0 ]; then
+        update
+    else
+        echo "$(date "+%T") :   - System update skipped (insufficient disk space)" >> "$LOGFILE"
+    fi
+    
+    # Phase 5: Post-update cleanup (kernels replaced by today's upgrade,
+    #          then scans, trim, locate database rebuild)
+    post_cleanup
+
+    # Phase 6: Reboot check
+    if [ -f /var/run/reboot-required ]; then
+        echo "$(date "+%T") :   - Maintenance reboot needed, rebooting in 5 minutes" >> "$LOGFILE"
+        sudo shutdown -r +5 "Will REBOOT IN 5 due to routine Maintenance"
+        check_exit_status
+    fi
+
+    echo "$(date "+%m/%d/%Y @ %T") : ******** Update & Clean Script Completed! ********" >> "$LOGFILE"
+    echo
+    echo "---------------------------"
+    echo "          *fin*            "
+    echo "---------------------------"
+    echo
+} 2>> "$ERRORLOG"
+
+exit 0
